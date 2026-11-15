@@ -104,7 +104,6 @@ existing deploys.
 | `UAM_RETENTION_FED_NONCE_HOURS`    | 1       | Federation-nonce retention window (hours)                 | 48-04 |
 | `UAM_RETENTION_DEMO_HOURS`         | 1       | Demo-session retention window (hours, forward-compat)     | 48-04 |
 | `UAM_RETENTION_CHALLENGE_MINUTES`  | 5       | Auth-challenge retention window (minutes, forward-compat) | 48-04 |
-| `UAM_LANDING_ENV`                  | (unset) | Set to `demo` to enable `/api/demo/*` routes in landing   | 48-09 |
 
 ### Retention tuning hazards
 
@@ -137,18 +136,6 @@ on the originating relay.
 `UAM_LOG_FORMAT=json` is recommended for production deploys (Datadog, Loki,
 ELK ingestion). Plain logs remain the default for backward compat with
 existing deploy scripts that grep human-readable logs.
-
-### Landing demo gating
-
-The landing app ships with `UAM_LANDING_ENV` unset by default. Set it to
-`demo` ONLY on the public demo deploy. Production `youam.network` deploys
-**MUST NOT** set `UAM_LANDING_ENV=demo` — `landing/middleware.ts` returns
-HTTP 404 for `/api/demo/*` routes when the var is unset, hiding the
-existence of the demo endpoints from production traffic.
-
-If `UAM_LANDING_ENV=demo` leaks into a production environment, demo APIs
-become publicly callable. Treat the env var with the same care as a
-secret-flag toggle.
 
 ### Federation drain coordination
 
