@@ -519,14 +519,34 @@ def _agents_here() -> tuple[list[str], list[str]]:
     return here, [n for n in names if n not in here]
 
 
+def _say_which(here: list[str], elsewhere: list[str]) -> None:
+    """Before the code is typed: which agents it will link, on which relay,
+    from which key folder. A code typed in the wrong folder or against the
+    wrong relay links the wrong set, and each use of a code is spent."""
+    cfg = SDKConfig(name="_probe")
+    click.echo(f"Relay: {cfg.relay_url}")
+    click.echo(f"Keys:  {cfg.key_dir}")
+    noun = "agent" if len(here) == 1 else f"{len(here)} agents"
+    click.echo(f"This links {noun}: {', '.join(here)}")
+    for name in elsewhere:
+        click.echo(f"{name}: not registered on this relay, skipped")
+    click.echo(
+        "Not the set you meant? Press Ctrl-C. UAM_RELAY_URL picks the relay "
+        "and UAM_HOME the folder."
+    )
+
+
 def _link_all() -> None:
     """`uam owner link --all`: one code (made for several agents) for each agent here."""
     here, elsewhere = _agents_here()
     if not here:
-        _error("No agent here is registered on this relay. Run `uam init --setup` first.")
+        cfg = SDKConfig(name="_probe")
+        _error(
+            f"No agent in {cfg.key_dir} is registered on {cfg.relay_url}. "
+            "Run `uam init --setup` first, or set UAM_RELAY_URL or UAM_HOME."
+        )
+    _say_which(here, elsewhere)
     code = _ask_code(_LINK_PROMPT)
-    for name in elsewhere:
-        click.echo(f"{name}: not registered on this relay, skipped")
 
     async def link_one(name: str) -> tuple[str, str | None, str | None]:
         """(address, words if it worked, why if it didn't)."""

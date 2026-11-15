@@ -342,6 +342,29 @@ def test_uam_owner_link_all_links_every_agent_here(ada, routed, terminal):
     assert "approve them together" in result.output
 
 
+def test_uam_owner_link_all_says_what_it_will_link_before_the_code(ada, routed, terminal):
+    runner = CliRunner()
+    for name in ("amy", "kit"):
+        assert runner.invoke(cli, ["init", "--name", name]).exit_code == 0
+    cfg = cli_main.SDKConfig(name="_probe")
+    result = runner.invoke(cli, ["owner", "link", "--all"], input=_fleet(ada, 2) + "\n")
+    assert result.exit_code == 0, result.output
+    before = result.output.split(cli_main._LINK_PROMPT)[0]
+    assert f"Relay: {cfg.relay_url}" in before
+    assert f"Keys:  {cfg.key_dir}" in before
+    assert "This links 2 agents: amy, kit" in before
+    assert "Ctrl-C" in before
+
+
+def test_uam_owner_link_all_names_the_relay_and_folder_when_none_is_here(routed, terminal):
+    result = CliRunner().invoke(cli, ["owner", "link", "--all"], input="X\n")
+    assert result.exit_code != 0
+    cfg = cli_main.SDKConfig(name="_probe")
+    assert str(cfg.key_dir) in result.output
+    assert cfg.relay_url in result.output
+    assert cli_main._LINK_PROMPT not in result.output
+
+
 def test_uam_owner_link_all_says_which_agents_it_could_not_link(ada, routed, terminal):
     runner = CliRunner()
     for name in ("amy", "kit"):
