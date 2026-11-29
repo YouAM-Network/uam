@@ -101,3 +101,54 @@ class TestAgentSyncMethods:
         result = agent.inbox_sync()
         assert result == expected
         assert isinstance(result[0], ReceivedMessage)
+
+
+class TestOneLoop:
+    """QA-001: every sync call runs on the same loop, for the agent's life."""
+
+    def test_sync_calls_share_one_loop(self):
+        async def current_loop():
+            return asyncio.get_running_loop()
+
+        first = _run_sync(current_loop())
+        assert _run_sync(current_loop()) is first
+        assert first.is_running()
+
+    async def test_works_from_inside_a_running_loop(self):
+        async def get_value():
+            return 7
+
+        assert _run_sync(get_value()) == 7
+
+    def test_a_sync_call_from_the_sdk_loop_is_refused_not_deadlocked(self):
+        async def inner():
+            return 1
+
+        async def outer():
+            return _run_sync(inner())
+
+        with pytest.raises(RuntimeError, match="await the async method"):
+            _run_sync(outer())
+
+    def test_a_task_left_on_the_loop_does_not_hold_the_process_open(self, tmp_path):
+        import subprocess
+        import sys
+
+        script = (
+            "import asyncio\n"
+            "from uam.sdk._sync import _run_sync\n"
+            "from uam.sdk.contact_book import ContactBook\n"
+            "async def start():\n"
+            "    asyncio.get_running_loop().create_task(asyncio.sleep(3600))\n"
+            "    book = ContactBook(r'%s')\n"
+            "    await book.open()\n"
+            "    return book\n"
+            "book = _run_sync(start())\n"
+            "_run_sync(book.close())\n"
+            "print('done')\n"
+        ) % str(tmp_path)
+        result = subprocess.run(
+            [sys.executable, "-c", script], capture_output=True, text=True, timeout=30
+        )
+        assert result.returncode == 0, result.stderr
+        assert result.stdout.strip() == "done"

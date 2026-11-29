@@ -196,17 +196,17 @@ class HandshakeManager:
                 trust_source="auto-accepted-provisional",
             )
             # Send handshake.accept back
-            await self._send_accept(agent, envelope.from_address, sender_vk)
-            logger.info(
-                "Auto-accepted handshake from %s", envelope.from_address
-            )
+            if await self._answer("handshake.accept", self._send_accept, agent, envelope.from_address, sender_vk):
+                logger.info(
+                    "Auto-accepted handshake from %s", envelope.from_address
+                )
         elif self._trust_policy == "allowlist-only":
             # Auto-deny: only pre-approved contacts are allowed
-            await self._send_deny(agent, envelope.from_address, sender_vk)
-            logger.info(
-                "Handshake auto-denied (allowlist-only) from %s",
-                envelope.from_address,
-            )
+            if await self._answer("handshake.deny", self._send_deny, agent, envelope.from_address, sender_vk):
+                logger.info(
+                    "Handshake auto-denied (allowlist-only) from %s",
+                    envelope.from_address,
+                )
         else:
             # approval-required: store in pending for manual review
             await self._contact_book.add_pending(
@@ -289,6 +289,23 @@ class HandshakeManager:
         logger.info(
             "Handshake accepted by %s, stored as pinned (TOFU)", envelope.from_address
         )
+
+    async def _answer(
+        self, name: str, send, agent: Agent, to_address: str, recipient_vk: VerifyKey
+    ) -> bool:
+        """Send an answer to a valid request; True if it went.
+
+        The request has passed every check and been taken in by now.  It
+        has also left the relay, so a failure to answer (the connection is
+        down) is logged, not raised: raising would make the caller drop a
+        request that was valid.
+        """
+        try:
+            await send(agent, to_address, recipient_vk)
+        except Exception as exc:
+            logger.warning("Could not send %s to %s: %s", name, to_address, exc)
+            return False
+        return True
 
     async def _send_accept(
         self,

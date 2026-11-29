@@ -254,12 +254,17 @@ class Agent:
         task, self._owner_request_task = self._owner_request_task, None
         if task is not None and not task.done():
             task.cancel()
-        # Close contact book first
-        await self._contact_book.close()
-        await self._replay_cache.close()
-        if self._transport:
-            await self._transport.disconnect()
-        self._connected = False
+        # Close contact book first.  Each step runs even if one before it
+        # failed: an open database or socket would keep the process alive.
+        try:
+            await self._contact_book.close()
+        finally:
+            try:
+                await self._replay_cache.close()
+            finally:
+                self._connected = False
+                if self._transport:
+                    await self._transport.disconnect()
 
     async def __aenter__(self) -> Agent:
         """Async context manager entry: connect and return self."""

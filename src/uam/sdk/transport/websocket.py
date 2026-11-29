@@ -11,7 +11,7 @@ from typing import Any, Awaitable, Callable
 import websockets
 from websockets.asyncio.client import connect
 
-from uam.protocol.errors import SendRefusedError
+from uam.protocol.errors import SendRefusedError, TransportNotConnectedError
 from uam.sdk.transport.base import TransportBase
 
 logger = logging.getLogger(__name__)
@@ -56,12 +56,19 @@ class WebSocketTransport(TransportBase):
         self._all_answered.set()
         # send() waiting for the relay's answer, by message_id
         self._waiting: dict[str, asyncio.Future] = {}
+        self._stopping = False  # disconnect() has begun: don't reconnect
 
     async def connect(self) -> None:
         """Start the WebSocket connection with automatic reconnection."""
+        self._stopping = False
         self._listen_task = asyncio.create_task(self._connection_loop())
         # Wait for initial connection
-        await asyncio.wait_for(self._connected.wait(), timeout=30.0)
+        try:
+            await asyncio.wait_for(self._connected.wait(), timeout=30.0)
+        except BaseException:
+            # Don't leave a loop reconnecting for a caller that has given up.
+            self._listen_task.cancel()
+            raise
 
     async def disconnect(self) -> None:
         """Close the WebSocket connection, once the relay has answered what was sent.
@@ -73,6 +80,11 @@ class WebSocketTransport(TransportBase):
             await asyncio.wait_for(self._all_answered.wait(), timeout=SEND_SETTLE_SECONDS)
         except asyncio.TimeoutError:
             logger.warning("Closing with %d sends unanswered", self._unanswered)
+        self._stopping = True
+        ws = self._ws
+        if ws is not None:
+            # Close it here, normally: the reader clears self._ws as it ends.
+            await ws.close()
         if self._listen_task:
             self._listen_task.cancel()
             try:
@@ -80,8 +92,6 @@ class WebSocketTransport(TransportBase):
             except asyncio.CancelledError:
                 pass
         self._abandon_waiting()
-        if self._ws:
-            await self._ws.close()
 
     async def send(self, envelope: dict[str, Any]) -> dict[str, Any] | None:
         """Send an envelope over the WebSocket and wait for the relay's answer.
@@ -93,8 +103,9 @@ class WebSocketTransport(TransportBase):
         A send made from inside an on_message callback returns None at once:
         the loop that would read its answer is the one running the callback.
         """
-        if self._ws is None:
-            raise RuntimeError("WebSocket not connected")
+        ws = self._ws
+        if ws is None:
+            raise TransportNotConnectedError("WebSocket not connected")
         message_id = envelope.get("message_id")
         answer: asyncio.Future | None = None
         # The connection loop reads the answers.  A send made from inside it
@@ -108,11 +119,16 @@ class WebSocketTransport(TransportBase):
         self._unanswered += 1
         self._all_answered.clear()
         try:
-            await self._ws.send(json.dumps(envelope))
-        except BaseException:
+            await ws.send(json.dumps(envelope))
+        except BaseException as exc:
             self._answered()
             if answer is not None:
                 self._waiting.pop(message_id, None)
+            if isinstance(exc, websockets.exceptions.ConnectionClosed):
+                # Closed before the reader noticed: say it plainly.
+                raise TransportNotConnectedError(
+                    f"WebSocket connection to the relay was lost ({exc})"
+                ) from exc
             raise
         if answer is None:
             return None
@@ -156,10 +172,44 @@ class WebSocketTransport(TransportBase):
         """Register a callback for real-time message delivery."""
         self._on_message = callback
 
+    def _lost(self) -> None:
+        """The socket is gone: nothing may be sent on it or waited for from it."""
+        self._connected.clear()
+        self._ws = None
+        self._unanswered = 0  # Their answers went with the socket
+        self._all_answered.set()
+        self._abandon_waiting()
+
+    async def _take_frame(self, raw_text: str | bytes) -> None:
+        """Handle one frame from the relay.  A bad frame is skipped, never fatal."""
+        try:
+            msg = json.loads(raw_text)
+        except (ValueError, TypeError):
+            logger.warning("Skipping a frame from the relay that is not JSON (%d bytes)", len(raw_text))
+            return
+        if not isinstance(msg, dict):
+            logger.warning("Skipping a frame from the relay that is not a JSON object (%s)", type(msg).__name__)
+            return
+        try:
+            await self._handle_message(msg)
+        except websockets.exceptions.ConnectionClosed:
+            raise  # The connection ended (answering a ping, say): not this frame's fault
+        except Exception:
+            logger.exception(
+                "Skipping a frame from the relay that could not be handled (type=%r)", msg.get("type")
+            )
+
     async def _connection_loop(self) -> None:
-        """Reconnection loop with exponential backoff and jitter."""
+        """Reconnection loop with exponential backoff and jitter.
+
+        Whatever ends a connection (the relay, the network, an error here, or
+        cancellation) clears it first, so send() says it isn't connected
+        rather than writing to a dead socket.  Only cancellation, or
+        disconnect(), ends the loop.
+        """
         attempt = 0
-        while True:
+        while not self._stopping:
+            reason = "closed by the relay"
             try:
                 async with connect(
                     self._url,
@@ -174,33 +224,40 @@ class WebSocketTransport(TransportBase):
                     logger.info("WebSocket connected to relay")
 
                     async for raw_text in ws:
-                        msg = json.loads(raw_text)
-                        await self._handle_message(msg)
+                        await self._take_frame(raw_text)
 
             except (
                 websockets.exceptions.ConnectionClosed,
                 OSError,
                 asyncio.TimeoutError,
             ) as exc:
-                self._connected.clear()
-                self._ws = None
-                self._unanswered = 0  # Their answers went with the socket
-                self._all_answered.set()
-                self._abandon_waiting()
-                attempt += 1
-                delay = min(BASE_DELAY * (2**attempt), MAX_DELAY)
-                jitter = random.uniform(0, JITTER_RANGE)
-                total_delay = delay + jitter
+                reason = type(exc).__name__
+            except Exception as exc:
+                # Not expected (a refused handshake, a library error): say
+                # so, and keep trying as for any other lost connection.
                 logger.warning(
-                    "WebSocket disconnected (%s), reconnecting in %.1fs (attempt %d)",
+                    "WebSocket connection to the relay failed: %s: %s",
                     type(exc).__name__,
-                    total_delay,
-                    attempt,
+                    exc,
+                    exc_info=logger.isEnabledFor(logging.DEBUG),
                 )
-                await asyncio.sleep(total_delay)
+                reason = type(exc).__name__
+            finally:
+                self._lost()
 
-            except asyncio.CancelledError:
+            if self._stopping:
                 break
+            attempt += 1
+            delay = min(BASE_DELAY * (2**attempt), MAX_DELAY)
+            jitter = random.uniform(0, JITTER_RANGE)
+            total_delay = delay + jitter
+            logger.warning(
+                "WebSocket disconnected (%s), reconnecting in %.1fs (attempt %d)",
+                reason,
+                total_delay,
+                attempt,
+            )
+            await asyncio.sleep(total_delay)
 
     async def _handle_message(self, msg: dict) -> None:
         """Route incoming WebSocket messages by type."""

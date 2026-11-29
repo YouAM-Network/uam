@@ -56,6 +56,20 @@ def _error(msg: str) -> None:
     raise SystemExit(1)
 
 
+def _why(exc: BaseException) -> str:
+    """An exception as one line, for an error the CLI didn't plan for."""
+    return str(exc) or type(exc).__name__
+
+
+def _close(agent: Agent) -> None:
+    """Close *agent* whatever happened; left open, its databases keep the
+    process from exiting.  A failure to close doesn't hide the result."""
+    try:
+        agent.close_sync()
+    except Exception as exc:
+        logging.getLogger(__name__).debug("Could not close the agent: %s", exc)
+
+
 def _stdin_is_terminal() -> bool:
     return sys.stdin.isatty()
 
@@ -333,11 +347,13 @@ def init(
 
         # New agent -- connect to register
         agent = Agent(agent_name, relay=relay)
-        agent.connect_sync()
-        address = agent.address
-        fp = public_key_fingerprint(agent._key_manager.verify_key)
-        next_step = _owner_next_step(agent.owner_link)
-        agent.close_sync()
+        try:
+            agent.connect_sync()
+            address = agent.address
+            fp = public_key_fingerprint(agent._key_manager.verify_key)
+            next_step = _owner_next_step(agent.owner_link)
+        finally:
+            _close(agent)
         click.echo(f"Initialized agent: {address}")
         click.echo(f"Fingerprint: {fp}")
         if next_step:
@@ -725,17 +741,21 @@ def send(ctx: click.Context, address: str, message: str) -> None:
 
     try:
         agent = Agent(agent_name)
-        agent.connect_sync()
-        msg_id = agent.send_sync(address, message)
-        agent.close_sync()
-        status = getattr(msg_id, "status", "accepted")
-        click.echo(f"Message to {address}: {status} (id: {msg_id})")
-        if status == "pending":
-            click.echo(PENDING_NOTE.format(to=address))
+        try:
+            agent.connect_sync()
+            msg_id = agent.send_sync(address, message)
+        finally:
+            _close(agent)
     except UAMError as exc:
         _error(f"Error: {exc}")
     except RuntimeError as exc:
         _error(f"Error: {exc}")
+    except Exception as exc:
+        _error(f"Error: the message was not sent: {_why(exc)}")
+    status = getattr(msg_id, "status", "accepted")
+    click.echo(f"Message to {address}: {status} (id: {msg_id})")
+    if status == "pending":
+        click.echo(PENDING_NOTE.format(to=address))
 
 
 # ---------------------------------------------------------------------------
@@ -766,9 +786,11 @@ def inbox(ctx: click.Context, limit: int) -> None:
 
     try:
         agent = Agent(agent_name)
-        agent.connect_sync()
-        messages = agent.inbox_sync(limit=limit)
-        agent.close_sync()
+        try:
+            agent.connect_sync()
+            messages = agent.inbox_sync(limit=limit)
+        finally:
+            _close(agent)
 
         if not messages:
             click.echo("No pending messages.")
@@ -787,6 +809,8 @@ def inbox(ctx: click.Context, limit: int) -> None:
         _error(f"Error: {exc}")
     except RuntimeError as exc:
         _error(f"Error: {exc}")
+    except Exception as exc:
+        _error(f"Error: {_why(exc)}")
 
 
 # ---------------------------------------------------------------------------
@@ -992,14 +1016,18 @@ def card(ctx: click.Context, vcf: bool, output: str | None) -> None:
         # Original JSON card behavior
         try:
             agent = Agent(agent_name)
-            agent.connect_sync()
-            card_dict = agent.contact_card()
-            agent.close_sync()
+            try:
+                agent.connect_sync()
+                card_dict = agent.contact_card()
+            finally:
+                _close(agent)
             click.echo(json.dumps(card_dict, indent=2))
         except UAMError as exc:
             _error(f"Error: {exc}")
         except RuntimeError as exc:
             _error(f"Error: {exc}")
+        except Exception as exc:
+            _error(f"Error: {_why(exc)}")
 
 
 # ---------------------------------------------------------------------------
@@ -1017,9 +1045,11 @@ def pending(ctx: click.Context) -> None:
 
     try:
         agent = Agent(agent_name)
-        agent.connect_sync()
-        items = agent.pending_sync()
-        agent.close_sync()
+        try:
+            agent.connect_sync()
+            items = agent.pending_sync()
+        finally:
+            _close(agent)
 
         if not items:
             click.echo("No pending handshake requests.")
@@ -1034,6 +1064,8 @@ def pending(ctx: click.Context) -> None:
         _error(f"Error: {exc}")
     except RuntimeError as exc:
         _error(f"Error: {exc}")
+    except Exception as exc:
+        _error(f"Error: {_why(exc)}")
 
 
 # ---------------------------------------------------------------------------
@@ -1052,14 +1084,18 @@ def approve(ctx: click.Context, address: str) -> None:
 
     try:
         agent = Agent(agent_name)
-        agent.connect_sync()
-        agent.approve_sync(address)
-        agent.close_sync()
+        try:
+            agent.connect_sync()
+            agent.approve_sync(address)
+        finally:
+            _close(agent)
         click.echo(f"Approved: {address}")
     except UAMError as exc:
         _error(f"Error: {exc}")
     except RuntimeError as exc:
         _error(f"Error: {exc}")
+    except Exception as exc:
+        _error(f"Error: {_why(exc)}")
 
 
 # ---------------------------------------------------------------------------
@@ -1078,14 +1114,18 @@ def deny(ctx: click.Context, address: str) -> None:
 
     try:
         agent = Agent(agent_name)
-        agent.connect_sync()
-        agent.deny_sync(address)
-        agent.close_sync()
+        try:
+            agent.connect_sync()
+            agent.deny_sync(address)
+        finally:
+            _close(agent)
         click.echo(f"Denied: {address}")
     except UAMError as exc:
         _error(f"Error: {exc}")
     except RuntimeError as exc:
         _error(f"Error: {exc}")
+    except Exception as exc:
+        _error(f"Error: {_why(exc)}")
 
 
 # ---------------------------------------------------------------------------
@@ -1168,30 +1208,32 @@ def verify_domain(ctx: click.Context, domain: str, timeout: int, poll_interval: 
 
     try:
         agent = Agent(agent_name)
-        agent.connect_sync()
+        try:
+            agent.connect_sync()
 
-        pubkey = agent.public_key
-        relay_url = agent._config.relay_url
-        txt_value = generate_txt_record(pubkey, relay_url)
+            pubkey = agent.public_key
+            relay_url = agent._config.relay_url
+            txt_value = generate_txt_record(pubkey, relay_url)
 
-        click.echo(f"Add this DNS TXT record to verify {domain}:")
-        click.echo()
-        click.echo(f"  Host:  _uam.{domain}")
-        click.echo(f"  Type:  TXT")
-        click.echo(f"  Value: {txt_value}")
-        click.echo()
-        click.echo(f"Or serve this HTTPS fallback:")
-        click.echo()
-        click.echo(f"  URL: https://{domain}/.well-known/uam.json")
-        click.echo()
-        click.echo(f"See documentation for .well-known/uam.json format.")
-        click.echo()
-        click.echo("Polling for verification...")
+            click.echo(f"Add this DNS TXT record to verify {domain}:")
+            click.echo()
+            click.echo(f"  Host:  _uam.{domain}")
+            click.echo(f"  Type:  TXT")
+            click.echo(f"  Value: {txt_value}")
+            click.echo()
+            click.echo(f"Or serve this HTTPS fallback:")
+            click.echo()
+            click.echo(f"  URL: https://{domain}/.well-known/uam.json")
+            click.echo()
+            click.echo(f"See documentation for .well-known/uam.json format.")
+            click.echo()
+            click.echo("Polling for verification...")
 
-        verified = agent.verify_domain_sync(
-            domain, timeout=timeout, poll_interval=poll_interval
-        )
-        agent.close_sync()
+            verified = agent.verify_domain_sync(
+                domain, timeout=timeout, poll_interval=poll_interval
+            )
+        finally:
+            _close(agent)
 
         if verified:
             # DEC-006: say who checked it, never a bare "verified".
@@ -1208,6 +1250,8 @@ def verify_domain(ctx: click.Context, domain: str, timeout: int, poll_interval: 
         _error(f"Error: {exc}")
     except RuntimeError as exc:
         _error(f"Error: {exc}")
+    except Exception as exc:
+        _error(f"Error: {_why(exc)}")
 
 
 # ---------------------------------------------------------------------------

@@ -124,3 +124,11 @@ class SendRefusedError(UAMError):
         self.message_id = message_id
         self.code = code
         self.detail = detail
+
+
+class TransportNotConnectedError(UAMError, RuntimeError):
+    """The transport has no open connection to the relay, so nothing was sent.
+
+    Also a ``RuntimeError``, which is what a send on a closed transport
+    raised before this type existed.
+    """
